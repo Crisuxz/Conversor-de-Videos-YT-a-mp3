@@ -1,97 +1,165 @@
 import customtkinter as ctk
-from tkinter import filedialog, messagebox
+from tkinter import messagebox, filedialog
 import yt_dlp
 import threading
+import requests
+from PIL import Image
+from io import BytesIO
 import os
-from pathlib import Path
 
-# Configuración del tema de CustomTkinter
-ctk.set_appearance_mode("System")  # Opciones: "System", "Dark", "Light"
-ctk.set_default_color_theme("blue")  # Opciones: "blue", "green", "dark-blue"
+# --- Configuración Base ---
+ctk.set_appearance_mode("System")  
+ctk.set_default_color_theme("blue")
 
-class App(ctk.CTk):
+class YtToMp3App(ctk.CTk):
     def __init__(self):
         super().__init__()
-        
-        # Configuración de la ventana principal
-        self.title("YT to MP3 Pro")
-        self.geometry("550x260")
+
+        self.title("YT to MP3 Converter Pro")
+        self.geometry("500x500")
         self.resizable(False, False)
         
-        # Ruta de descarga por defecto (Carpeta 'Descargas' del usuario)
-        self.download_path = str(Path.home() / "Downloads")
-        
-        self.setup_ui()
-        
-    def setup_ui(self):
-        # Título
-        self.title_label = ctk.CTkLabel(self, text="YouTube a MP3", font=ctk.CTkFont(size=24, weight="bold"))
+        self.download_path = os.path.join(os.path.expanduser('~'), 'Downloads')
+        self.timer_id = None 
+
+        # --- Widgets ---
+        self.title_label = ctk.CTkLabel(self, text="YT to MP3 Pro 🎧", font=("Segoe UI", 24, "bold"))
         self.title_label.pack(pady=(20, 10))
-        
-        # Entrada de URL
-        self.url_entry = ctk.CTkEntry(self, placeholder_text="Pega el enlace del video o playlist aquí...", width=450)
-        self.url_entry.pack(pady=10)
-        
-        # Marco para la selección de ruta
+
+        self.url_var = ctk.StringVar()
+        self.url_var.trace_add("write", self.on_url_change)
+
+        self.url_entry = ctk.CTkEntry(self, width=400, textvariable=self.url_var, placeholder_text="Pega la URL de YouTube aquí...")
+        self.url_entry.pack(pady=(10, 20))
+
+        self.thumbnail_label = ctk.CTkLabel(self, text="", width=320, height=180, fg_color="gray30", corner_radius=8)
+        self.thumbnail_label.pack(pady=5)
+
+        self.video_title_label = ctk.CTkLabel(self, text="", font=("Segoe UI", 12), wraplength=400)
+        self.video_title_label.pack(pady=5)
+
         self.path_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.path_frame.pack(pady=5)
+        self.path_frame.pack(pady=10)
         
-        self.path_entry = ctk.CTkEntry(self.path_frame, width=340)
-        self.path_entry.insert(0, self.download_path)
-        self.path_entry.configure(state="readonly") # Solo lectura para evitar errores de escritura manual
-        self.path_entry.pack(side="left", padx=(0, 10))
+        self.path_label = ctk.CTkLabel(self.path_frame, text=f"Ruta: {self.download_path}", font=("Segoe UI", 10))
+        self.path_label.pack(side="left", padx=10)
         
-        self.browse_btn = ctk.CTkButton(self.path_frame, text="Examinar...", width=100, command=self.choose_directory)
-        self.browse_btn.pack(side="left")
+        self.change_path_btn = ctk.CTkButton(self.path_frame, text="Cambiar", width=80, command=self.change_path)
+        self.change_path_btn.pack(side="left")
+
+        self.download_btn = ctk.CTkButton(self, text="Descargar MP3", command=self.download_audio_thread, state="disabled", height=40, font=("Segoe UI", 14, "bold"))
+        self.download_btn.pack(pady=10)
+
+        self.status_label = ctk.CTkLabel(self, text="", font=("Segoe UI", 12))
+        self.status_label.pack(pady=5)
+
+    def change_path(self):
+        new_path = filedialog.askdirectory(initialdir=self.download_path)
+        if new_path:
+            self.download_path = new_path
+            self.path_label.configure(text=f"Ruta: {self.download_path}")
+
+    # --- Lógica Automática de Vista Previa ---
+    def on_url_change(self, *args):
+        if self.timer_id is not None:
+            self.after_cancel(self.timer_id)
         
-        # Botón de Descarga
-        self.download_btn = ctk.CTkButton(self, text="Descargar Audio", font=ctk.CTkFont(weight="bold"), command=self.start_download)
-        self.download_btn.pack(pady=(15, 5))
+        self.timer_id = self.after(400, self.evaluate_url)
+
+    def evaluate_url(self):
+        url = self.url_var.get().strip()
         
-        # Etiqueta de estado
-        self.status_label = ctk.CTkLabel(self, text="", text_color="gray", font=ctk.CTkFont(size=12))
-        self.status_label.pack(pady=0)
-        
-    def choose_directory(self):
-        # Abrir el explorador de archivos para elegir carpeta
-        folder_selected = filedialog.askdirectory(initialdir=self.download_path)
-        if folder_selected:
-            self.download_path = folder_selected
-            self.path_entry.configure(state="normal")
-            self.path_entry.delete(0, "end")
-            self.path_entry.insert(0, self.download_path)
-            self.path_entry.configure(state="readonly")
+        if "youtube.com" in url or "youtu.be" in url:
+            self.status_label.configure(text="Buscando información...", text_color="#f39c12")
+            self.download_btn.configure(state="disabled")
+            threading.Thread(target=self.fetch_video_info, args=(url,), daemon=True).start()
+        else:
+            self.update_preview_ui(None, "")
+            self.status_label.configure(text="")
+            self.download_btn.configure(state="disabled")
+
+    def fetch_video_info(self, url):
+        try:
+            ydl_opts = {'quiet': True, 'extract_flat': 'in_playlist'}
             
-    def start_download(self):
-        url = self.url_entry.get().strip()
-        if not url:
-            messagebox.showwarning("Advertencia", "Por favor, ingresa una URL válida.")
-            return
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                
+                # Detectar si es una playlist creada por usuario (PL)
+                is_playlist = "list=PL" in url and 'entries' in info
+                
+                if is_playlist:
+                    # Si es playlist, intentamos obtener el título de la lista
+                    title = info.get('title', 'Playlist sin título')
+                    # Para la miniatura, usamos la del primer video de la lista
+                    first_entry = info['entries'][0] if len(info['entries']) > 0 else {}
+                    thumb_url = first_entry.get('thumbnail')
+                    if not thumb_url and first_entry.get('thumbnails'):
+                        thumb_url = first_entry['thumbnails'][-1].get('url')
+                else:
+                    # Si es un video normal (o mix que tratamos como individual)
+                    if 'entries' in info and len(info['entries']) > 0:
+                        info = info['entries'][0]
+                    
+                    title = info.get('title', 'Video Desconocido')
+                    thumb_url = info.get('thumbnail')
+                    if not thumb_url and info.get('thumbnails'):
+                        thumb_url = info['thumbnails'][-1].get('url')
+
+                if thumb_url:
+                    response = requests.get(thumb_url)
+                    img_data = Image.open(BytesIO(response.content)).convert("RGB")
+                    ctk_image = ctk.CTkImage(light_image=img_data, dark_image=img_data, size=(320, 180))
+                    
+                    self.after(0, self.update_preview_ui, ctk_image, title)
+                else:
+                    self.after(0, self.update_preview_ui, None, title)
+
+        except Exception:
+            self.after(0, lambda: self.status_label.configure(text="Error: Enlace no válido.", text_color="#c0392b"))
+            self.after(0, lambda: self.update_preview_ui(None, ""))
+            self.after(0, lambda: self.download_btn.configure(state="disabled"))
+
+    def update_preview_ui(self, image, title):
+        if image:
+            self.thumbnail_label.configure(image=image, text="")
+        else:
+            text_to_show = "Sin miniatura" if title else ""
+            self.thumbnail_label.configure(image="", text=text_to_show)
             
-        self.status_label.configure(text="Descargando y convirtiendo... (Puede tardar)", text_color="#d35400")
+        self.video_title_label.configure(text=title)
+        if title:
+            self.status_label.configure(text="¡Información cargada!", text_color="#27ae60")
+            self.download_btn.configure(state="normal") 
+
+    # --- Lógica de Descarga Automatizada ---
+    def download_audio_thread(self):
+        url = self.url_var.get().strip()
+        if not url: return
+
+        download_playlist = "list=PL" in url
+
+        self.status_label.configure(text="Descargando y convirtiendo...", text_color="#d35400")
         self.download_btn.configure(state="disabled")
         
-        # Ejecutamos en un hilo separado
-        threading.Thread(target=self.process_download, args=(url,), daemon=True).start()
-        
-    def process_download(self, url):
+        threading.Thread(target=self.process_download, args=(url, download_playlist), daemon=True).start()
+
+    def process_download(self, url, download_playlist):
         try:
-            # Configuración de la ruta de salida basada en la carpeta seleccionada
-            if 'list=' in url:
-                # Crea una subcarpeta con el nombre de la playlist
-                outtmpl = os.path.join(self.download_path, '%(playlist_title)s', '%(title)s.%(ext)s')
+            if download_playlist:
+                output_template = os.path.join(self.download_path, '%(playlist_title)s', '%(title)s.%(ext)s')
             else:
-                outtmpl = os.path.join(self.download_path, '%(title)s.%(ext)s')
-                
+                output_template = os.path.join(self.download_path, '%(title)s.%(ext)s')
+
             ydl_opts = {
                 'format': 'bestaudio/best',
-                'outtmpl': outtmpl,
+                'outtmpl': output_template,
                 'postprocessors': [{
                     'key': 'FFmpegExtractAudio',
                     'preferredcodec': 'mp3',
                     'preferredquality': '192',
                 }],
-                'noplaylist': False,
+                'noplaylist': not download_playlist, 
                 'quiet': True,
                 'no_warnings': True
             }
@@ -99,22 +167,15 @@ class App(ctk.CTk):
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([url])
 
-            # Actualizar interfaz de forma segura
-            self.after(0, self.download_success)
+            self.after(0, lambda: self.status_label.configure(text="¡Descarga completada con éxito!", text_color="#27ae60"))
             
         except Exception as e:
-            self.after(0, self.download_error, str(e))
-            
-    def download_success(self):
-        self.status_label.configure(text="¡Descarga completada con éxito!", text_color="#27ae60")
-        self.url_entry.delete(0, "end")
-        self.download_btn.configure(state="normal")
-        
-    def download_error(self, error_msg):
-        self.status_label.configure(text="Error en la descarga", text_color="#c0392b")
-        messagebox.showerror("Error", f"Ocurrió un error:\n{error_msg}")
-        self.download_btn.configure(state="normal")
+            self.after(0, lambda: self.status_label.configure(text="Error en la descarga", text_color="#c0392b"))
+            self.after(0, lambda: messagebox.showerror("Error", f"Ocurrió an error:\n{str(e)}"))
+        finally:
+            self.after(0, lambda: self.download_btn.configure(state="normal"))
+            self.after(0, lambda: self.url_var.set("")) 
 
 if __name__ == "__main__":
-    app = App()
+    app = YtToMp3App()
     app.mainloop()
